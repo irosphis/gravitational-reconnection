@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.py[cod]
+/.DS_Store
+/numerics/N*/
+/figures/
+/animation/
+/output/
+/output_N*/
+/summary.json
