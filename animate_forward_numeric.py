@@ -10,7 +10,10 @@ import tempfile
 import numpy as np
 
 import plot_forward_numeric as plot
-from numerics import evolve_t0 as adm
+from numerics.adm import Parameters, Solver
+from numerics.fields import C, FieldSlice
+from numerics.runs import fingerprint
+from scipy.interpolate import RectBivariateSpline
 
 HERE = Path(__file__).resolve().parent
 OUT = HERE / 'animation'
@@ -24,15 +27,26 @@ def times():
     return [i / 100000 for i in ticks]
 
 
-def frame(folder, lang, index, t, g, k):
-    ell = np.sqrt(g[..., 2, 2])
-    data = plot.trace(t, plot.fields(adm.x, adm.y, ell, g, k))
+def frame(folder, lang, index, t, cache, x=None, metric_z=None):
+    path = cache / f'{index:04d}.npz'
+    if metric_z is None:
+        with np.load(path, allow_pickle=False) as f:
+            spline = RectBivariateSpline(f['x'], f['x'], f['ell'])
+            data = dict(spline=spline, ell_s=float(spline.ev(0., 0.)),
+                        windows=dict(zip('ABCD', f['windows'])),
+                        curves=list(zip('CB', f['targets'].tolist(), f['xyz'])))
+    else:
+        field = FieldSlice(x, metric_z)
+        data = field.panel(t)
+        np.savez_compressed(path, x=x, ell=field.ell, windows=list(data['windows'].values()),
+                            targets=[dst for _, dst, _ in data['curves']],
+                            xyz=[xyz for _, _, xyz in data['curves']])
     curves = data['curves']
     ell_s = data['ell_s']
-    pairs = 'A–C, B–D' if ell_s < plot.C else 'A–B, C–D'
+    pairs = 'A–C, B–D' if ell_s < C else 'A–B, C–D'
     xy_error = max(np.linalg.norm(xyz[-1, :2] - data['windows'][dst])
                    for _, dst, xyz in curves)
-    drift = max(np.max(np.abs(data['spline'].ev(*xyz[:, :2].T) - plot.C))
+    drift = max(np.max(np.abs(data['spline'].ev(*xyz[:, :2].T) - C))
                 for _, _, xyz in curves)
     z_max = max(np.max(xyz[:, 2]) for _, _, xyz in curves)
     if not (xy_error < 1e-6 and drift < 1e-6 and z_max < Z_TOP):
@@ -57,19 +71,35 @@ def frame(folder, lang, index, t, g, k):
                 z_max=z_max, xy_error=xy_error, level_drift=drift)
 
 
-def render(states, folder, lang, workers):
+def render(folder, lang, workers, recompute):
+    timeline = [0., *times()]
+    cache = OUT / 'frames'
+    cache.mkdir(parents=True, exist_ok=True)
+    manifest = cache / 'complete.txt'
+    key = fingerprint(Parameters()) + repr(timeline)
+    reuse = (not recompute and manifest.exists() and manifest.read_text() == key
+             and all((cache / f'{i:04d}.npz').is_file() for i in range(len(timeline))))
+    if reuse:
+        print('Reusing animation data', flush=True)
+        states = ((t, None, None) for t in timeline)
+    else:
+        manifest.write_text('')
+        solver = Solver()
+        states = ((t, solver.x, g[..., :, 2].copy()) for t, g, _ in solver.evolve_steps(timeline[1:]))
     # Keep only a few ADM states in flight, even for long animations.
     pending, rows = [], []
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        for i, (t, g, k) in enumerate(states):
-            pending.append(pool.submit(frame, folder, lang, i, t, g, k))
+        for i, (t, x, metric_z) in enumerate(states):
+            pending.append(pool.submit(frame, folder, lang, i, t, cache, x, metric_z))
             if len(pending) >= 2*workers:
                 rows.append(pending.pop(0).result())
             if i % 50 == 0:
                 print(f'Frame {i}, t={t:.5f}', flush=True)
         rows.extend(f.result() for f in pending)
-    if [r['t'] for r in rows] != [0., *times()]:
+    if [r['t'] for r in rows] != timeline:
         raise ValueError('Missing or unordered frames')
+    if not reuse:
+        manifest.write_text(key)
     return rows
 
 
@@ -101,8 +131,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--lang', choices=['zh', 'en'], default='en')
     parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--recompute', action='store_true', help='rebuild numerical frames')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
-        rows = render(adm.evolve_steps(times()), folder, args.lang, args.workers)
+        rows = render(folder, args.lang, args.workers, args.recompute)
         encode(folder, rows, args.lang)

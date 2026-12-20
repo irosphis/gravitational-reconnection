@@ -8,159 +8,13 @@ import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from matplotlib import font_manager
 from matplotlib.lines import Line2D
-from scipy.interpolate import RectBivariateSpline
-from scipy.optimize import brentq
-from scipy.integrate import solve_ivp
+from numerics.adm import GRID, TIMES, Parameters
+from numerics.fields import C
+from numerics.runs import get_run, load_panel
+from plot_fonts import preferred_en_font, preferred_zh_font
 
 HERE = Path(__file__).resolve().parent
-GRID = 241
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('grid', type=int, nargs='?', default=GRID, help='grid size (default 241)')
-    parser.add_argument('--zh', action='store_true', help='also draw the Chinese version')
-    args = parser.parse_args()
-    GRID = args.grid
-DATA = HERE / f'numerics/N{GRID}'
-OUT = HERE / ('output' if GRID == 241 else f'output_N{GRID}')
-if __name__ == '__main__':
-    OUT.mkdir(parents=True, exist_ok=True)
-
-C = 1.006
-Y = 0.7
-TIMES = [0.0, 0.036, 0.039, 0.090]
-
-STATIC_FONT_CANDIDATES = [
-    '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
-    '/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf',
-    str(Path.home() / '.nix-profile/share/texmf/fonts/opentype/public/fandol/FandolSong-Regular.otf'),
-    str(Path.home() / '.nix-profile/share/texmf/fonts/opentype/public/fandol/FandolHei-Regular.otf'),
-]
-for fp in STATIC_FONT_CANDIDATES:
-    if Path(fp).exists():
-        font_manager.fontManager.addfont(fp)
-
-static_families = {
-    f.name for f in font_manager.fontManager.ttflist
-    if not f.fname.endswith('-VF.otf.ttc')
-}
-preferred_zh_font = 'DejaVu Serif'
-for cand in ['FandolSong', 'Noto Serif CJK SC', 'Noto Sans CJK SC', 'Noto Sans CJK JP', 'FandolHei', 'SimSun', 'Microsoft YaHei']:
-    if cand in static_families:
-        preferred_zh_font = cand
-        break
-
-preferred_en_font = 'DejaVu Serif'
-for cand in ['Liberation Serif', 'Times New Roman', 'STIXGeneral', 'DejaVu Serif']:
-    if cand in static_families:
-        preferred_en_font = cand
-        break
-
-
-def load(t):
-    with np.load(DATA / f'slice_{t:+.3f}.npz') as d:
-        return fields(d['x'], d['y'], d['ell'], d['metric'], d['k'])
-
-
-def fields(xs, ys, ell, g, extr):
-    """Build the same spatial interpolants from a snapshot or a live ADM step."""
-    s_ell = RectBivariateSpline(xs, ys, ell)
-    ell_t = extr[..., 2, 2] / ell
-    theta_t = 2 * extr[..., :, 2] / ell[..., None] - g[..., :, 2] * ell_t[..., None] / ell[..., None] ** 2
-    s_gxx = RectBivariateSpline(xs, ys, g[..., 0, 0])
-    s_ell_t = RectBivariateSpline(xs, ys, ell_t)
-    s_ftx = RectBivariateSpline(xs, ys, theta_t[..., 0])
-    s_fty = RectBivariateSpline(xs, ys, theta_t[..., 1])
-    a_x = RectBivariateSpline(xs, ys, g[..., 0, 2] / ell)
-    a_y = RectBivariateSpline(xs, ys, g[..., 1, 2] / ell)
-
-    def val(x, y):
-        return float(s_ell.ev(x, y))
-
-    def grad(x, y):
-        return float(s_ell.ev(x, y, dx=1)), float(s_ell.ev(x, y, dy=1))
-
-    def bz(x, y):
-        return float(a_y.ev(x, y, dx=1) - a_x.ev(x, y, dy=1))
-
-    return {
-        'x': xs, 'y': ys, 'ell': ell, 'spline': s_ell,
-        'val': val, 'grad': grad, 'bz': bz, 'ell_s': val(0.0, 0.0),
-        'gxx': s_gxx, 'ell_t': s_ell_t, 'Ftx': s_ftx, 'Fty': s_fty,
-    }
-
-
-def trace(t, f=None):
-    if f is None:
-        f = load(t)
-    val, grad, bz = f['val'], f['grad'], f['bz']
-
-    def get_root(y, side):
-        lo, hi = (-1.2, -0.008) if side == 'left' else (0.008, 1.2)
-        return brentq(lambda x: val(x, y) - C, lo, hi, xtol=1e-11)
-
-    win = {
-        n: (get_root(Y if n in 'AB' else -Y, 'left' if n in 'AC' else 'right'), Y if n in 'AB' else -Y)
-        for n in 'ABCD'
-    }
-    window_diagnostics = {}
-    for lab, (wx, wy) in win.items():
-        gx, _ = grad(wx, wy)
-        et = float(f['ell_t'].ev(wx, wy))
-        vx = -et / gx
-        speed2 = float(f['gxx'].ev(wx, wy)) * vx ** 2
-        ftx = float(f['Ftx'].ev(wx, wy))
-        fty = float(f['Fty'].ev(wx, wy))
-        residual = np.array([-vx * ftx, ftx, fty + vx * bz(wx, wy), et + vx * gx])
-        window_diagnostics[lab] = {
-            'x': float(wx), 'y': float(wy), 'v_x': vx,
-            'speed_squared': speed2, 'u_norm': -1.0 + speed2,
-            'iuF_components': residual.tolist(),
-            'iuF_max_abs': float(np.max(np.abs(residual))),
-        }
-    f['window_diagnostics'] = window_diagnostics
-
-    curves = []
-    if f['ell_s'] < C:
-        for source, target in [('C', 'A'), ('B', 'D')]:
-            ys = np.linspace(win[source][1], win[target][1], 400)
-
-            def rhs(y, p):
-                x, z = p
-                gx, gy = grad(x, y)
-                return [-gy / gx, -bz(x, y) / gx]
-
-            sol = solve_ivp(
-                rhs, (ys[0], ys[-1]), [win[source][0], 0.0],
-                t_eval=ys, rtol=2e-8, atol=1e-10, method='DOP853', max_step=0.01,
-            )
-            if not sol.success:
-                raise RuntimeError(sol.message)
-            xyz = np.array([sol.y[0], ys, sol.y[1]]).T
-            curves.append((source, target, xyz))
-    else:
-        for source, target in [('C', 'D'), ('B', 'A')]:
-            xs = np.linspace(win[source][0], win[target][0], 400)
-
-            def rhs(x, p):
-                y, z = p
-                gx, gy = grad(x, y)
-                return [-gx / gy, bz(x, y) / gy]
-
-            sol = solve_ivp(
-                rhs, (xs[0], xs[-1]), [win[source][1], 0.0],
-                t_eval=xs, rtol=2e-8, atol=1e-10, method='DOP853', max_step=0.01,
-            )
-            if not sol.success:
-                raise RuntimeError(sol.message)
-            xyz = np.array([xs, sol.y[0], sol.y[1]]).T
-            curves.append((source, target, xyz))
-
-    f['windows'] = win
-    f['curves'] = curves
-    f['t'] = t
-    return f
 
 
 def plot_3d_field_lines(ax, curves, pre_critical, colors):
@@ -296,7 +150,7 @@ def draw_panel(ax, data, z_top=Z_TOP):
         ax.plot([xy_t, xy_t], [XY_LIM, XY_LIM], [Z_FLOOR, z_top], color=grid_col, lw=0.45, zorder=1)
 
     # Equal-l level contours and instantaneous separatrix l = l_s(t) on white bottom plane
-    ZZ = data['spline'].ev(gx_grid[:, None], gy_grid[None, :]).T
+    ZZ = data['spline'](gx_grid, gy_grid).T
     bg_levels = [0.85, 0.92, 0.97, 1.04, 1.09, 1.16]
     ax.contour(
         gx_grid, gy_grid, ZZ, levels=bg_levels, zdir='z', offset=Z_FLOOR,
@@ -353,7 +207,7 @@ def draw_panel(ax, data, z_top=Z_TOP):
     ax.set_zlabel('$z$', labelpad=-2, fontsize=9.5, color='black')
 
 
-def render_figure(all_data, lang='zh'):
+def render_figure(all_data, out, grid, lang='en'):
     set_style(lang)
     is_en = lang == 'en'
     suffix = '_en' if is_en else ''
@@ -382,20 +236,23 @@ def render_figure(all_data, lang='zh'):
     )
 
     stem = f'reconnection_forward_4panel{suffix}'
-    fig.savefig(OUT / f'{stem}.png', dpi=220, bbox_inches='tight', pad_inches=0.06)
-    fig.savefig(OUT / f'{stem}.pdf', bbox_inches='tight', pad_inches=0.06)
-    if GRID == 241:
+    fig.savefig(out / f'{stem}.png', dpi=220, bbox_inches='tight', pad_inches=0.06)
+    fig.savefig(out / f'{stem}.pdf', bbox_inches='tight', pad_inches=0.06)
+    if grid == GRID:
         (HERE / 'figures').mkdir(exist_ok=True)
         for ext in ('pdf', 'png'):
-            shutil.copy2(OUT / f'{stem}.{ext}', HERE / f'figures/{stem}.{ext}')
+            shutil.copy2(out / f'{stem}.{ext}', HERE / f'figures/{stem}.{ext}')
     plt.close(fig)
 
 
-if __name__ == '__main__':
-    all_data = [trace(t) for t in TIMES]
-    if args.zh:
-        render_figure(all_data, lang='zh')
-    render_figure(all_data, lang='en')
+def draw(run, zh=False):
+    grid = run['parameters']['n']
+    out = HERE / ('output' if grid == GRID else f'output_N{grid}')
+    out.mkdir(exist_ok=True)
+    all_data = [load_panel(run, t) for t in TIMES]
+    if zh:
+        render_figure(all_data, out, grid, lang='zh')
+    render_figure(all_data, out, grid)
 
     log = []
     for data in all_data:
@@ -420,10 +277,10 @@ if __name__ == '__main__':
             ),
         })
 
-    (OUT / 'figure_diagnostics.json').write_text(
+    (out / 'figure_diagnostics.json').write_text(
         json.dumps(
             {
-                'grid_N': GRID,
+                'grid_N': grid,
                 'initial_sigma_model': '-phi**2/2+w',
                 'c': C,
                 'times': TIMES,
@@ -434,4 +291,12 @@ if __name__ == '__main__':
             ensure_ascii=False,
         )
     )
-    print('Saved Figure 1 in', OUT)
+    print('Saved Figure 1 in', out)
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('grid', type=int, nargs='?', default=GRID, help='grid size (default 241)')
+    parser.add_argument('--zh', action='store_true', help='also draw the Chinese version')
+    parser.add_argument('--recompute', action='store_true')
+    args = parser.parse_args()
+    draw(get_run(Parameters(n=args.grid), args.recompute), args.zh)

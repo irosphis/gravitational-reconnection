@@ -1,72 +1,92 @@
 #!/usr/bin/env python3
-"""Summarize the three rerun grids and check moving windows on all N=241 slices."""
-from pathlib import Path
+"""Summarize the paper runs without recomputing curvature or field lines."""
+import argparse
 import json
+
 import numpy as np
-from scipy.interpolate import RectBivariateSpline
-from scipy.optimize import brentq
+from pathlib import Path
 
-ROOT=Path(__file__).resolve().parent
-C=1.006
-Y=0.7
+from numerics.adm import EPS, TWISTS, TIMES, DT, Parameters
+from numerics.fields import C, Y
+from numerics.runs import crossing_time, get_run, read_series, run_dir, slice_name
 
-def check_windows(path):
-    with np.load(path) as d:
-        x=d['x']; y=d['y']; ell=d['ell']; g=d['metric']; k=d['k']
-    s=RectBivariateSpline(x,y,ell)
-    et=k[...,2,2]/ell
-    td=2*k[..., :,2]/ell[...,None]-g[..., :,2]*et[...,None]/ell[...,None]**2
-    fields={name:RectBivariateSpline(x,y,arr) for name,arr in {
-        'ellt':et, 'gxx':g[...,0,0], 'Ftx':td[...,0], 'Fty':td[...,1],
-        'theta_x':g[...,0,2]/ell,'theta_y':g[...,1,2]/ell}.items()}
-    windows={}
-    for name in 'ABCD':
-        yy=Y if name in 'AB' else -Y
-        lo,hi=(-1.2,-0.008) if name in 'AC' else (0.008,1.2)
-        xx=brentq(lambda xx:float(s.ev(xx,yy))-C,lo,hi,xtol=1e-11)
-        gx=float(s.ev(xx,yy,dx=1)); ellt=float(fields['ellt'].ev(xx,yy))
-        vx=-ellt/gx
-        speed2=float(fields['gxx'].ev(xx,yy))*vx**2
-        ftx=float(fields['Ftx'].ev(xx,yy)); fty=float(fields['Fty'].ev(xx,yy))
-        q=float(fields['theta_y'].ev(xx,yy,dx=1)-fields['theta_x'].ev(xx,yy,dy=1))
-        res=np.array([-vx*ftx,ftx,fty+vx*q,ellt+vx*gx])
-        windows[name]={'x':xx,'y':yy,'v_x':vx,'speed_squared':speed2,
-                       'u_norm':-1+speed2,'iuF_max_abs':float(np.max(np.abs(res)))}
-    return {'time':float(path.stem.split('_')[1]),'windows':windows}
+HERE = Path(__file__).resolve().parent
 
-summary={'initial_sigma_model':'-phi**2/2+w',
- 'elliptic_coefficient':'(eps**2/4)*exp(2*phi+phi**2)*[d_x(x*chi)]**2',
- 'parameters':{'kappa':1.0,'H':0.16,'epsilon':0.10,'a0':0.8,'R':1.5,'T':0.09,'dt':0.003,'c':C,'window_y_abs':Y},
- 'grids':[]}
-for n in (81,161,241):
-    d=json.loads((ROOT/f'numerics/N{n}/diagnostics.json').read_text())
-    figdir=ROOT/('output' if n==241 else f'output_N{n}')
-    f=json.loads((figdir/'figure_diagnostics.json').read_text())
-    summary['grids'].append({'N':n,'dx':d['dx'],'w_max':d['w_max'],
-      'Hamiltonian_RMS_r09_t009':d['ham_rms_r09_+0.090'],
-      'ell_s_t009':d['ell_center_+0.090'],
-      'ell_s_t0036':d['ell_center_+0.036'],'ell_s_t0039':d['ell_center_+0.039'],
-      'connection_pairs':[fr['pair'] for fr in f['frame_data']],
-      'window_speed_squared_max_four_frames':max(w['speed_squared'] for fr in f['frame_data'] for w in fr['window_diagnostics'].values()),
-      'iuF_max_abs_four_frames':max(w['iuF_max_abs'] for fr in f['frame_data'] for w in fr['window_diagnostics'].values())})
 
-fd=json.loads((ROOT/'output/figure_diagnostics.json').read_text())
-summary['four_frames_window_offsets']=[]
-for f in fd['frame_data']:
-    offsets={pair:float(z-f['markers_z'][pair[-1]]) for pair,z in f['end_z'].items()}
-    summary['four_frames_window_offsets'].append({'time':f['time'],'end_minus_target_reference_z':offsets,'max_abs':max(abs(v) for v in offsets.values())})
-lo,hi=fd['frame_data'][1:3]
-summary['crossing_time_linear_interpolation']=lo['time']+(C-lo['ell_s'])/(hi['ell_s']-lo['ell_s'])*(hi['time']-lo['time'])
-slice_paths=sorted((ROOT/'numerics/N241').glob('slice_*.npz'))
-if len(slice_paths) != 31:
-    raise RuntimeError('Run numerics/evolve_t0.py 241 first: the full diagnostic summary requires all 31 saved times.')
-checks=[check_windows(p) for p in slice_paths]
-summary['N241_all_saved_window_checks']={
-    'sample_count':len(checks),'t_min':min(r['time'] for r in checks),'t_max':max(r['time'] for r in checks),
-    'max_speed_squared':max(w['speed_squared'] for r in checks for w in r['windows'].values()),
-    'max_u_norm':max(w['u_norm'] for r in checks for w in r['windows'].values()),
-    'max_iuF_abs':max(w['iuF_max_abs'] for r in checks for w in r['windows'].values()),
-    'records':checks}
-(ROOT/'summary.json').write_text(json.dumps(summary,indent=2,ensure_ascii=False))
-print(json.dumps({key:value for key,value in summary.items() if key!='N241_all_saved_window_checks'},indent=2,ensure_ascii=False))
-print('Saved-slice window check:',{k:v for k,v in summary['N241_all_saved_window_checks'].items() if k!='records'})
+def statistics(run):
+    rows = run['records']
+    peak = max(rows, key=lambda row: row['ham_rms'])
+    return dict(epsilon=run['eps'], samples=len(rows), t_c=run['t_c'],
+                max_ham_rms=peak['ham_rms'], t_max_ham=peak['t'],
+                max_speed_squared=max(row['max_speed_squared'] for row in rows),
+                max_iuF_abs=max(row['max_iuF_abs'] for row in rows))
+
+
+def report(runs):
+    values = [statistics(r) for r in runs]
+    print('epsilon   samples      t_c       max RMS     max speed^2    max |i_u F|')
+    for row in values:
+        print(f"{row['epsilon']:6.2f} {row['samples']:8} {row['t_c']:12.7f}"
+              f" {row['max_ham_rms']:12.6g} {row['max_speed_squared']:12.6g}"
+              f" {row['max_iuF_abs']:14.4g}")
+    return values
+
+
+def endpoints(run):
+    folder = run_dir(Parameters(**run['parameters']))
+    offsets = []
+    for t in TIMES:
+        with np.load(folder/slice_name(t)) as panel:
+            dz = {f'{src}-{dst}': float(xyz[-1, 2])
+                  for src, dst, xyz in zip('CB', panel['targets'], panel['xyz'])}
+        offsets.append(dict(time=t, end_minus_target_reference_z=dz,
+                            max_abs=max(abs(value) for value in dz.values())))
+    return offsets
+
+
+def grid_stats(run):
+    rows = {r['t']: r for r in run['records']}
+    snaps = [rows[t] for t in TIMES]
+    pairs = ['、'.join(sorted('–'.join(sorted(k.split('-'))) for k in row['end_minus_target_reference_z']))
+             for row in endpoints(run)]
+    return dict(connection_pairs=pairs, N=run['parameters']['n'], dx=run['dx'], w_max=run['w_max'],
+                Hamiltonian_RMS_r09_t009=rows[TIMES[-1]]['ham_rms'],
+                ell_s_t009=rows[TIMES[-1]]['ell_s'],
+                ell_s_t0036=rows[TIMES[1]]['ell_s'], ell_s_t0039=rows[TIMES[2]]['ell_s'],
+                window_speed_squared_max_four_frames=max(r['max_speed_squared'] for r in snaps),
+                iuF_max_abs_four_frames=max(r['max_iuF_abs'] for r in snaps))
+
+
+def summarize(runs, coarse=()):
+    primary = next(r for r in runs if r['eps'] == EPS)
+    regular = [r for r in primary['records'] if abs(r['t']/DT-round(r['t']/DT)) < 1e-9]
+    # Keep the original regular-step diagnostics separate from the refined series.
+    checks = dict(sample_count=len(regular), t_min=regular[0]['t'], t_max=regular[-1]['t'],
+                  max_speed_squared=max(r['max_speed_squared'] for r in regular),
+                  max_iuF_abs=max(r['max_iuF_abs'] for r in regular),
+                  records=[dict(time=r['t'], windows=r['windows']) for r in regular])
+    checks['max_u_norm'] = checks['max_speed_squared']-1
+    p = Parameters(**primary['parameters'])
+    pars = dict(kappa=p.kappa, H=p.H, epsilon=p.eps, a0=p.a0, R=p.radius,
+                T=regular[-1]['t'], dt=DT, c=C, window_y_abs=Y)
+    summary = dict(parameters=pars, runs=report(runs),
+                   initial_sigma_model='-phi**2/2+w',
+                   elliptic_coefficient='(eps**2/4)*exp(2*phi+phi**2)*[d_x(x*chi)]**2',
+                   four_frames_window_offsets=endpoints(primary),
+                   grids=[grid_stats(r) for r in (*coarse, primary)],
+                   crossing_time_linear_interpolation=crossing_time(regular),
+                   N241_all_saved_window_checks=checks)
+    (HERE / 'summary.json').write_text(json.dumps(summary, indent=2, allow_nan=False))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--published', action='store_true', help='use only the committed CSV')
+    args = parser.parse_args()
+    if args.published:
+        report(read_series(HERE / 'results/diagnostics.csv'))
+    else:
+        runs = [get_run(Parameters(eps=e)) for e in TWISTS]
+        coarse = [get_run(p) for p in (Parameters(81), Parameters(161))
+                  if (run_dir(p) / 'diagnostics.json').exists()]
+        summarize(runs, coarse)
